@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host tests for the NVRAM and computer name persistence daemon."""
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import tempfile
@@ -50,7 +51,7 @@ esac
 HOST_TOOLS = (
     '/bin/mkdir', '/bin/chmod', '/bin/cat', '/bin/rm', '/bin/mv',
     '/usr/bin/awk', '/usr/bin/sed', '/usr/bin/cut', '/usr/bin/tr',
-    '/usr/bin/head', '/usr/bin/touch', '/usr/bin/cmp',
+    '/usr/bin/head', '/usr/bin/touch', '/usr/bin/cmp', '/usr/bin/printf',
 )
 
 
@@ -243,6 +244,37 @@ class PersistNvram(unittest.TestCase):
                 self.assertEqual((db / 'nvram.txt').read_text(), self.old)
                 self.assertEqual((db / 'session').read_text(), 'old-boot\n')
                 self.assertFalse((root / 'restored').exists())
+
+    def test_launch_daemon_does_not_bind_stdio_to_dev_console(self):
+        plist = plistlib.loads(SCRIPT.with_name('org.erhai.persist.plist').read_bytes())
+        self.assertNotEqual(plist.get('StandardOutPath'), '/dev/console')
+        self.assertNotEqual(plist.get('StandardErrorPath'), '/dev/console')
+
+    def test_unwritable_stdout_does_not_corrupt_state_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / 'db/erhai-persist'
+            db.mkdir(parents=True)
+            (db / 'named').touch()
+            (db / 'session').write_text('old-boot\n')
+            (db / 'nvram.txt').write_text(self.old)
+            stubs = {
+                'sysctl': 'echo this-boot',
+                'nvram': 'if [ "$1" = -f ]; then exit 0; fi\n'
+                         'if [ ! -f boot-done ]; then touch boot-done; printf "loader\\tdefault\\n"; else printf "loader\\tdefault\\nsetting\\tafter\\n"; fi',
+                'sleep': 'kill -TERM "$PPID"',
+            }
+            for name, body in stubs.items():
+                cmd = root / name
+                cmd.write_text('#!/bin/sh\n' + body + '\n')
+                cmd.chmod(0o755)
+            script = root / 'persist.sh'
+            script.write_text(rewrite_script(root, root))
+            with open('/dev/null', 'rb') as ro_stdout:
+                subprocess.run(['/bin/sh', str(script)], cwd=root,
+                               stdout=ro_stdout, stderr=subprocess.DEVNULL, timeout=10)
+            self.assertEqual((db / 'session').read_text(), 'this-boot\n')
+            self.assertEqual((db / 'nvram.txt').read_text(), 'setting\tafter\n')
 
 
 if __name__ == '__main__':

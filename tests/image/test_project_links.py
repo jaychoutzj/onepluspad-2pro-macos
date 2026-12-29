@@ -105,7 +105,7 @@ def run(listed, applied=None, overrides=(), uids=(), sessions=(), files=None, ru
                          ('/Users/*', f'{tmp}/Users/*'), ('/usr/bin/stat -f %u', 'basename')]:
             assert str(old) in text, old
             text = text.replace(str(old), str(new))
-        for tool in ('/usr/bin/grep', '/usr/bin/sed', '/usr/bin/tr', '/bin/cat', '/bin/mv'):
+        for tool in ('/usr/bin/grep', '/usr/bin/sed', '/usr/bin/tr', '/usr/bin/printf', '/bin/cat', '/bin/mv', '/bin/echo'):
             text = text.replace(tool, shutil.which(Path(tool).name))
         subprocess.run(['sh', '-c', text, 'project-links', str(tmp / 'relocated')],
                        env={'PATH': '/usr/bin:/bin', 'STATE': str(tmp / 'state')}, capture_output=True)
@@ -184,8 +184,8 @@ def boot(tmp, build):
                      ('"$root"/usr/local/bin/* "$root"/Applications/* "$root/Library/Input Methods"/*', '')]:
         assert str(old) in text, old
         text = text.replace(str(old), str(new))
-    for tool in ('/usr/bin/grep', '/usr/bin/find', '/usr/bin/sort', '/usr/bin/readlink', '/usr/bin/sed', '/usr/bin/tr', '/bin/cat',
-                 '/bin/cp', '/bin/mv', '/bin/mkdir', '/bin/ls', '/bin/rm', '/bin/ln'):
+    for tool in ('/usr/bin/grep', '/usr/bin/find', '/usr/bin/sort', '/usr/bin/readlink', '/usr/bin/sed', '/usr/bin/tr',
+                 '/usr/bin/printf', '/bin/cat', '/bin/cp', '/bin/mv', '/bin/mkdir', '/bin/ls', '/bin/rm', '/bin/ln', '/bin/echo'):
         text = text.replace(tool, shutil.which(Path(tool).name))
     (tmp / 'jobs').write_text('')
     (tmp / 'relocated').write_text('')
@@ -214,7 +214,7 @@ class SystemSettings(unittest.TestCase):
         text = SCRIPT.read_text()
         text = text[text.index('while read -r domain key'):text.index('# BlueTool')]
         text = text.replace('/usr/bin/defaults', str(state / 'defaults')).replace('/usr/bin/sed', shutil.which('sed'))
-        subprocess.run(['sh', '-uc', f'settings={state}/table\n{text}'], env={'PATH': '/usr/bin:/bin', 'STATE': str(state)},
+        subprocess.run(['sh', '-uc', f'say() {{ :; }}\nsettings={state}/table\n{text}'], env={'PATH': '/usr/bin:/bin', 'STATE': str(state)},
                        check=True, capture_output=True)
         return (state / 'writes').read_text().splitlines()
 
@@ -249,7 +249,7 @@ class Links(unittest.TestCase):
             gone.symlink_to('/opt/erhai/Applications/Gone.app')
             (Path(tmp) / 'list').write_text('Library/Input Methods/Ours.app\topt/erhai/Applications/Ours.app\n')
             text = SCRIPT.read_text()
-            for tool in ('/usr/bin/readlink', '/usr/bin/dirname', '/bin/mkdir', '/bin/ln', '/bin/rm'):
+            for tool in ('/usr/bin/readlink', '/usr/bin/dirname', '/usr/bin/printf', '/bin/mkdir', '/bin/ln', '/bin/rm'):
                 text = text.replace(tool, shutil.which(Path(tool).name))
             subprocess.run(['sh', '-c', text, 'project-links', f'{tmp}/list', str(root)], check=True, capture_output=True)
             self.assertEqual(str(keyboard.readlink()), '/opt/erhai/Applications/Ours.app')
@@ -329,6 +329,58 @@ class DataTemplate(unittest.TestCase):
             printed = boot(tmp, '26D1')
             self.assertEqual(text('Library/Apple/XProtect/changed'), 'new')
             self.assertIn('added /Library/New/a.plist', printed)
+
+
+class LaunchdLogging(unittest.TestCase):
+    def test_launch_daemon_does_not_bind_stdio_to_dev_console(self):
+        # loginwindow calls revoke("/dev/console") at user login, breaking fd 1/2 for boot-started daemons.
+        plist = plistlib.loads(SCRIPT.with_name('org.erhai.project-links.plist').read_bytes())
+        self.assertNotEqual(plist.get('StandardOutPath'), '/dev/console')
+        self.assertNotEqual(plist.get('StandardErrorPath'), '/dev/console')
+
+    def test_unwritable_stdout_does_not_corrupt_state_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / 'state').mkdir()
+            (tmp / 'state/overrides').write_text('')
+            (tmp / 'state/running').write_text('')
+            (tmp / 'state/sessions').write_text('')
+            (tmp / 'db').mkdir()
+            (tmp / 'launchctl').write_text(LAUNCHCTL)
+            (tmp / 'launchctl').chmod(0o755)
+            (tmp / 'sw_vers').write_text('#!/bin/sh\necho 26C91\n')
+            (tmp / 'sw_vers').chmod(0o755)
+            (tmp / 'rootless.conf').write_text('')
+            (tmp / 'template').mkdir()
+            (tmp / 'data').mkdir()
+            (tmp / 'firmlinks').write_text('/AppleInternal\tAppleInternal\n')
+            (tmp / 'relocated').write_text('')
+            (tmp / 'disabled-jobs').write_text('a.job\n')
+            text = SCRIPT.read_text()
+            for old, new in [('/bin/launchctl', tmp / 'launchctl'), ('/opt/erhai/share/system-settings', '/dev/null'),
+                             ('/usr/bin/sw_vers', tmp / 'sw_vers'), ('/System/Library/Sandbox/rootless.conf', tmp / 'rootless.conf'),
+                             ('/System/Library/Templates/Data', tmp / 'template'), ('/System/Volumes/Data', tmp / 'data'),
+                             ('/private/var/db/erhai-data-template', tmp / 'stamp'), ('/usr/share/firmlinks', tmp / 'firmlinks'),
+                             ('/opt/erhai/share/disabled-jobs', tmp / 'disabled-jobs'),
+                             ('/private/var/db/erhai-disabled-jobs', tmp / 'applied'),
+                             ('/private/var/db/com.apple.xpc.launchd', tmp / 'db'),
+                             ('/private/etc/bluetool', tmp / 'bluetool'),
+                             ('/private/var/db/.AppleSetupDone', tmp / 'relocated'),
+                             ('/Library/Managed Preferences', tmp / 'managed'), ('/usr/bin/chflags uchg', 'chmod a-w'),
+                             ('"$root"/usr/local/bin/* "$root"/Applications/* "$root/Library/Input Methods"/*', ''),
+                             ('/Users/*', f'{tmp}/Users/*'), ('/usr/bin/stat -f %u', 'basename')]:
+                text = text.replace(str(old), str(new))
+            for tool in ('/usr/bin/grep', '/usr/bin/find', '/usr/bin/sort', '/usr/bin/readlink', '/usr/bin/sed', '/usr/bin/tr',
+                         '/usr/bin/printf', '/bin/cat', '/bin/cp', '/bin/mv', '/bin/mkdir', '/bin/ls', '/bin/rm', '/bin/ln', '/bin/echo'):
+                text = text.replace(tool, shutil.which(Path(tool).name))
+            with open('/dev/null', 'rb') as ro_stdout:
+                subprocess.run(['sh', '-c', text, 'project-links', str(tmp / 'relocated')],
+                               env={'PATH': '/usr/bin:/bin', 'STATE': str(tmp / 'state')},
+                               stdout=ro_stdout, stderr=subprocess.DEVNULL)
+            self.assertEqual((tmp / 'stamp').read_text(), '26C91\n')
+            self.assertEqual((tmp / 'applied').read_text().split(), ['a.job'])
+            pages = plistlib.loads((tmp / 'managed/com.apple.SetupAssistant.managed.plist').read_bytes())
+            self.assertEqual(pages, {'SkipSetupItems': ['All']})
 
 if __name__ == '__main__':
     unittest.main()
