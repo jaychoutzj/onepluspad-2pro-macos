@@ -145,14 +145,21 @@ def driver_firmware():
 
 
 def display_override(work):
-    """The built-in panel's HiDPI modes from board.toml, in the override file macOS reads for the display identity the
-    driver publishes. Each mode is the 2x backing of one size, two big-endian 32-bit numbers."""
-    hidpi = runpy.run_path(str(PROJECT / 'tools/board.py'))['CONFIG']['display']['hidpi']
+    """The built-in panel's color coordinates and HiDPI modes from board.toml, in the override file macOS reads for the
+    display identity the driver publishes. Each mode is the 2x backing of one size, two big-endian 32-bit numbers."""
+    display = runpy.run_path(str(PROJECT / 'tools/board.py'))['CONFIG']['display']
+    hidpi = display['hidpi']
     vendor, product = hidpi['vendor_id'], hidpi['product_id']
     modes = [struct.pack('>II', 2 * w, 2 * h) for w, h in hidpi['logical_sizes']]
+    override = {'DisplayVendorID': vendor, 'DisplayProductID': product, 'IOGFlags': 4, 'scale-resolutions': modes}
+    # NativeGopDisplay's DisplayAttributes alone leave the factory Color LCD profile at sRGB when the override omits
+    # primaries. Mirror board.toml's CIE xy values (IOGraphicsTypes.h kDisplay*PointX/Y) in the override.
+    for color in ('Red', 'Green', 'Blue', 'White'):
+        x, y = display['panel']['chromaticity'][color.lower()]
+        override[f'Display{color}PointX'] = x
+        override[f'Display{color}PointY'] = y
     source = work / 'display-override.plist'
-    source.write_bytes(plistlib.dumps({'DisplayVendorID': vendor, 'DisplayProductID': product, 'IOGFlags': 4,
-                                       'scale-resolutions': modes}))
+    source.write_bytes(plistlib.dumps(override))
     return source, f'Library/Displays/Contents/Resources/Overrides/DisplayVendorID-{vendor:x}/DisplayProductID-{product:x}'
 
 
