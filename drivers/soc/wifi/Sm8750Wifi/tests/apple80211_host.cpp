@@ -1411,6 +1411,26 @@ int main()
     CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(8) == 0x0800u);
   }
 
+  // ---- Routine Apple80211 status errnos vs unexpected IOUC/driver failures
+  {
+    CHECK(isExpectedStatusErrno(false, kSsid, kErrNotAssociated));
+    CHECK(isExpectedStatusErrno(false, kBssid, kErrNotAssociated));
+    CHECK(isExpectedStatusErrno(false, kScanResult, kErrEndOfResults));
+    CHECK(isExpectedStatusErrno(false, kScanResult, kErrPowerOff));
+    CHECK(isExpectedStatusErrno(true, kScanReq, kErrPowerOff));
+    CHECK(isExpectedStatusErrno(false, 346, kErrUnsupported));
+    CHECK(isExpectedStatusErrno(true, kVirtualIfCreate, kErrUnsupported));
+    // Non-routine failures and SET-side EIO/ENOENT must remain unexpected.
+    CHECK(!isExpectedStatusErrno(true, kAssociate, kErrNotAssociated));
+    CHECK(!isExpectedStatusErrno(true, kAssociate, kErrEndOfResults));
+    CHECK(!isExpectedStatusErrno(false, kSsid, kErrEndOfResults));
+    CHECK(!isExpectedStatusErrno(false, kSsid, kErrFault));
+    CHECK(!isExpectedStatusErrno(true, kAssociate, kErrInval));
+    CHECK(!isExpectedStatusErrno(true, kCipherKey, kErrAccess));
+    CHECK(!isExpectedStatusErrno(false, kSsid, 0));
+    CHECK(!isExpectedStatusErrno(false, kSsid, -1));
+  }
+
   if (failures) {
     std::printf("apple80211_host: %d failure(s)\n", failures);
     return 1;

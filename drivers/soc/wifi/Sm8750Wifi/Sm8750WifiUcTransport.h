@@ -21,6 +21,21 @@ inline bool ucCommandAccepted(uint32_t command)
   return command == kUcGetCmd || command == kUcSetCmd;
 }
 
+// Per-boot cap for repeated IOUserClient failure diagnostics (shared with
+// Sm8750Wifi80211::noteUcFailure), preventing retry loops from flooding logs.
+constexpr uint32_t kUcFailureLogLimit = 32;
+
+// Log the first call to each selector on a client and up to kUcFailureLogLimit
+// unexpected selector errors; skip repeated successes and routine Apple80211
+// status errnos (already logged once per kind by Seen::first()).
+inline bool ucShouldLogSelector(bool first, bool success, bool expectedStatus, uint32_t &errorLogs)
+{
+  if (first) return true;
+  if (success || expectedStatus) return false;
+  if (__atomic_load_n(&errorLogs, __ATOMIC_RELAXED) >= kUcFailureLogLimit) return false;
+  return __atomic_fetch_add(&errorLogs, 1u, __ATOMIC_RELAXED) < kUcFailureLogLimit;
+}
+
 // Apple80211IOCTLSetWrapper copies a SET payload into the IOUserClient's
 // kernel input structure immediately after the command/length words.  The
 // selector's `data` word at offset 0x08 is therefore the first eight payload

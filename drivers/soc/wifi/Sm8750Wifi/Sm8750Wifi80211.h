@@ -100,6 +100,7 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
   uint32_t fUcScanRecords = 0;     // records in the current selector-0 scan
   bool fUcScanActive = false;
   uint32_t fUcFailureLogs = 0;     // rate limit for raw user-client failure diagnostics
+  uint32_t fUcSelectorErrorLogs = 0;  // rate limit for unexpected selector error lines
   uint32_t fScanLines = 0;   // the scans logged one by one (with the asking process), at most kScanLinesMax
   uint64_t fScanSerial = 0;  // every SCAN_REQ gets one (ADOPTION.md 6.1 item 3): the 15 ms CoreWLAN scan is found by it
   uint32_t fScanRecords = 0; // records served since the serial's scan; printed at its list end
@@ -182,9 +183,14 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
   void stop(IOService *provider) override;
   // the user client's side (Sm8750Wifi80211Uc.h)
   IOReturn newUserClient(task_t owningTask, void *security, UInt32 type, OSDictionary *properties, IOUserClient **handler) override;
-  IOReturn ucRequest(IOExternalMethodArguments *args, bool large, uint32_t &answered, uint32_t &requestType);
+  IOReturn ucRequest(IOExternalMethodArguments *args, bool large, uint32_t &answered, uint32_t &requestType,
+                     bool &expectedStatus);
   uint32_t ucMode();
   void noteUserClient(const char *what, task_t task, uint32_t type, uint64_t calls);
+  bool shouldLogSelector(bool first, bool success, bool expectedStatus)
+  {
+    return sm8750wifi::a80211::ucShouldLogSelector(first, success, expectedStatus, fUcSelectorErrorLogs);
+  }
   void noteSelector(uint32_t selector, uint32_t inBytes, uint32_t inDescriptorBytes, uint32_t outBytes,
                     uint32_t outDescriptorBytes, uint32_t scalarIn, uint32_t scalarOut, uint32_t requestType, uint32_t answered,
                     IOReturn result, uint64_t calls);
@@ -1526,10 +1532,12 @@ IOReturn Sm8750Wifi80211::newUserClient(task_t owningTask, void *security, UInt3
 
 // An apple80211 request through the client: the five fields of the structure read, the request answered by the same handler the
 // ioctls use, and the driver's errno returned unchanged.  For a raw get, IO80211's variable structure output is the data buffer.
-IOReturn Sm8750Wifi80211::ucRequest(IOExternalMethodArguments *args, bool large, uint32_t &answered, uint32_t &requestType)
+IOReturn Sm8750Wifi80211::ucRequest(IOExternalMethodArguments *args, bool large, uint32_t &answered, uint32_t &requestType,
+                                    bool &expectedStatus)
 {
   using namespace sm8750wifi::a80211;
   requestType = ~0u;
+  expectedStatus = false;
   uint32_t cmd = ~0u, length = ~0u, type = ~0u;
   int32_t val = 0;
   uint64_t data = 0;
@@ -1716,10 +1724,12 @@ IOReturn Sm8750Wifi80211::ucRequest(IOExternalMethodArguments *args, bool large,
     records = fUcScanRecords;
     fUcScanActive = false;
     IOLockUnlock(fLock);
-    note80211("%s: %u records served through the user client, list end 5", fIfName, unsigned(records));
+    if (__atomic_load_n(&fScanLines, __ATOMIC_RELAXED) <= kScanLinesMax)
+      note80211("%s: %u records served through the user client, list end 5", fIfName, unsigned(records));
   }
   const IOReturn result = e > 0 ? IOReturn(e) : kIOReturnError;
-  if (!(cmd == kUcGetCmd && type == kScanResult && e == kErrEndOfResults))
+  expectedStatus = e > 0 && isExpectedStatusErrno(cmd == kUcSetCmd, int32_t(type), e);
+  if (!expectedStatus)
     noteUcFailure("apple80211 returned an unhandled error", args, cmd, length, data, type, val, result);
   return result;
 }
@@ -1758,8 +1768,9 @@ void Sm8750Wifi80211::noteUcFailure(const char *reason, const IOExternalMethodAr
 {
   // A malformed caller can hit this path repeatedly while CoreWLAN retries. Keep enough evidence for the next boot without
   // turning a retry loop into a console flood or logging raw payload bytes (inline SET 20/SET 3 carry credentials).
+  if (__atomic_load_n(&fUcFailureLogs, __ATOMIC_RELAXED) >= sm8750wifi::a80211::kUcFailureLogLimit) return;
   const uint32_t serial = __atomic_fetch_add(&fUcFailureLogs, 1u, __ATOMIC_RELAXED);
-  if (serial >= 32) return;
+  if (serial >= sm8750wifi::a80211::kUcFailureLogLimit) return;
   auto contains = [](uint64_t pointer, const void *base, uint32_t bytes) {
     if (!base || !bytes) return false;
     const uint64_t begin = reinterpret_cast<uint64_t>(base);

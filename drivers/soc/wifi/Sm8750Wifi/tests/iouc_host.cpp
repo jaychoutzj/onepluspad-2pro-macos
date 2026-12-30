@@ -61,10 +61,12 @@ struct FakeArguments {
 int main()
 {
   using sm8750wifi::a80211::DescriptorPreparation;
+  using sm8750wifi::a80211::kUcFailureLogLimit;
   using sm8750wifi::a80211::kUcGetCmd;
   using sm8750wifi::a80211::kUcSetCmd;
   using sm8750wifi::a80211::readDescriptor;
   using sm8750wifi::a80211::ucCommandAccepted;
+  using sm8750wifi::a80211::ucShouldLogSelector;
   using sm8750wifi::a80211::writeDescriptor;
   constexpr uint32_t requestBytes = 0x3c30;
   constexpr uint32_t replyBytes = 0x2720;
@@ -123,6 +125,25 @@ int main()
   assert(output.prepares == 1 && output.completes == 1 && !output.prepared);
   assert(output.bytes[0x271c] == 0x22 && output.bytes[0x271f] == 0x55);
   assert(!writeDescriptor(&output, args.structureOutputDescriptorSize, 0x271f, marker, sizeof marker));
+
+  // Selector log gating: first call per selector always logs without burning the
+  // failure budget; repeated successes and routine Apple80211 status errnos are
+  // silent; unexpected errors stop at kUcFailureLogLimit without wrapping.
+  uint32_t errorLogs = 0;
+  assert(ucShouldLogSelector(true, true, false, errorLogs) && errorLogs == 0);
+  assert(ucShouldLogSelector(true, false, true, errorLogs) && errorLogs == 0);
+  assert(ucShouldLogSelector(true, false, false, errorLogs) && errorLogs == 0);
+  assert(!ucShouldLogSelector(false, true, false, errorLogs) && errorLogs == 0);
+  for (uint32_t i = 0; i < 1000; ++i)
+    assert(!ucShouldLogSelector(false, false, true, errorLogs));
+  assert(errorLogs == 0);
+  uint32_t logged = 0;
+  for (uint32_t i = 0; i < kUcFailureLogLimit + 10; ++i)
+    if (ucShouldLogSelector(false, false, false, errorLogs)) ++logged;
+  assert(logged == kUcFailureLogLimit && errorLogs == kUcFailureLogLimit);
+  assert(ucShouldLogSelector(true, true, false, errorLogs));
+  assert(errorLogs == kUcFailureLogLimit);
+
   std::puts("iouc_host: all checks passed");
   return 0;
 }

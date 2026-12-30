@@ -308,6 +308,18 @@ constexpr int kErrUnsupported = 102;  // EOPNOTSUPP on Darwin
 constexpr int kErrInval = 22, kErrFault = 14;
 constexpr int kErrAccess = 13;        // EACCES, IO80211's answer to a caller without the Wi-Fi entitlement
 
+// Routine Apple80211 status returns in normal operation (unassociated GETs,
+// end of SCAN_RESULT iteration, radio off, unsupported requests). Seen::first()
+// logs each distinct (type, set, length, error) once; these are not user-client
+// transport failures.
+inline bool isExpectedStatusErrno(bool set, int32_t type, int error)
+{
+  if (error == kErrUnsupported || error == kErrPowerOff) return true;
+  if (!set && error == kErrNotAssociated) return true;
+  if (!set && type == kScanResult && error == kErrEndOfResults) return true;
+  return false;
+}
+
 // ---------------------------------------------------------------------------------------------------------- who may ask
 // The Wi-Fi entitlement of IO80211Family 1200.13.1 (the pinned collection): IO80211APIUserClient::initWithTask refuses a task
 // without it (checkEntitlement: copyClientEntitlement is true), and over the ioctls setCountryCode answers EACCES to a caller

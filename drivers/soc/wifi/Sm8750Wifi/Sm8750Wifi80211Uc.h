@@ -125,7 +125,7 @@ bool Sm8750Wifi80211Uc::start(IOService *provider)
 
 IOReturn Sm8750Wifi80211Uc::clientClose()
 {
-  if (fOwner) fOwner->noteUserClient("closed", fTask, fType, fCalls);
+  if (fOwner) fOwner->noteUserClient("closed", fTask, fType, __atomic_load_n(&fCalls, __ATOMIC_RELAXED));
   terminate();
   return kIOReturnSuccess;
 }
@@ -141,7 +141,7 @@ void Sm8750Wifi80211Uc::free()
 // EventMonitoringInit falls back to it), so the port is only logged.
 IOReturn Sm8750Wifi80211Uc::registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon)
 {
-  if (fOwner) fOwner->noteUserClient("asked for a notification port", fTask, uint32_t(type), fCalls);
+  if (fOwner) fOwner->noteUserClient("asked for a notification port", fTask, uint32_t(type), __atomic_load_n(&fCalls, __ATOMIC_RELAXED));
   const IOReturn result = IOUserClient::registerNotificationPort(port, type, refCon);
   if (fOwner && result != kIOReturnSuccess)
     fOwner->noteUcFailure("notification port registration failed", nullptr, ~0u, 0, 0, ~0u, 0, result);
@@ -157,7 +157,7 @@ IOReturn Sm8750Wifi80211Uc::externalMethod(uint32_t selector, IOExternalMethodAr
     fOwner->noteUcFailure("externalMethod arguments are null", nullptr, ~0u, 0, 0, ~0u, 0, kIOReturnNotReady);
     return kIOReturnNotReady;
   }
-  ++fCalls;
+  const uint64_t call = __atomic_add_fetch(&fCalls, 1u, __ATOMIC_RELAXED);
   const uint32_t inBytes = args->structureInputSize;
   const uint32_t inDescriptorBytes = args->structureInputDescriptor
                                          ? (args->structureInputDescriptor->getLength() > UINT32_MAX
@@ -175,6 +175,7 @@ IOReturn Sm8750Wifi80211Uc::externalMethod(uint32_t selector, IOExternalMethodAr
   IOReturn result = kIOReturnUnsupported;
   uint32_t answered = 0;   // bytes of the structure output written
   uint32_t requestType = ~0u;
+  bool expectedStatus = false;
   switch (selector) {
   case kUcSelRequest:
   case kUcSelRequestBig:
@@ -182,7 +183,7 @@ IOReturn Sm8750Wifi80211Uc::externalMethod(uint32_t selector, IOExternalMethodAr
     // owner prepares input/output around the whole request before any
     // readBytes/writeBytes (Sm8750Wifi80211.h::ucRequest), then completes them
     // on every return path; this dispatch itself only selects the request.
-    result = fOwner->ucRequest(args, selector == kUcSelRequestBig, answered, requestType);
+    result = fOwner->ucRequest(args, selector == kUcSelRequestBig, answered, requestType, expectedStatus);
     break;
   case kUcSelUseIouc:
   case kUcSelDkSupport:
@@ -206,10 +207,13 @@ IOReturn Sm8750Wifi80211Uc::externalMethod(uint32_t selector, IOExternalMethodAr
     fOwner->noteUcFailure("unsupported user-client selector", args, ~0u, 0, 0, requestType, 0, result);
     break;
   }
-  const bool first = selector < kUcSelMax && !(fSeen & (1u << selector));
-  if (selector < kUcSelMax) fSeen |= 1u << selector;
-  if (first || result != kIOReturnSuccess)
+  bool first = false;
+  if (selector < kUcSelMax) {
+    const uint32_t bit = 1u << selector;
+    first = (__atomic_fetch_or(&fSeen, bit, __ATOMIC_RELAXED) & bit) == 0;
+  }
+  if (fOwner->shouldLogSelector(first, result == kIOReturnSuccess, expectedStatus))
     fOwner->noteSelector(selector, inBytes, inDescriptorBytes, outBytes, outDescriptorBytes, args->scalarInputCount,
-                         args->scalarOutputCount, requestType, answered, result, fCalls);
+                         args->scalarOutputCount, requestType, answered, result, call);
   return result;
 }
