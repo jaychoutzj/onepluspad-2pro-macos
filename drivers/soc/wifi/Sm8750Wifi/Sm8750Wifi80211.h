@@ -23,6 +23,7 @@
 #include <IOKit/IOLocks.h>
 #include <LogLine.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
@@ -719,12 +720,19 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
     return ENXIO;
   }
   const bool scanSet = set && (type == kScanReq || type == kScanReqMultiple);
+  const uint64_t readerId = uint64_t(uintptr_t(current_thread()));
   ScanAsk ask, probe;   // what the scan asks for; the names of it the list does not have
   uint32_t probes = 0;
   bool live = false;
   IOLockLock(fLock);
-  // A background publication needs no SCAN_DONE. Pick it up at the next list boundary.
-  if (scanSet || (!set && type == kScanResult && fScanEnds.refreshBeforeRead(*fState))) refreshScanLocked();
+  // Refresh the snapshot only when no other thread is mid-drain in GET SCAN_RESULT;
+  // otherwise defer until the next list boundary so active readers see a stable list.
+  if (scanSet) {
+    if (!hasOtherActiveScanReader(*fState, readerId)) refreshScanLocked();
+    else fScanEnds.pendingList = true;
+  } else if (!set && type == kScanResult && fScanEnds.refreshBeforeRead(*fState)) {
+    refreshScanLocked();
+  }
   if (scanSet) {
     scanReqInfo(rq, io, ask, fScratch);
     live = scanAskLive(*fState, ask);
@@ -734,7 +742,7 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
   absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
   fState->nowNs = nowNs;
   fState->awdlEnabled = sm8750_wifi_airlink_available() != 0;
-  Answer a = handle(*fState, kIdentity, set, rq, io, fScratch, haveRegChannels ? &regChannels : nullptr);
+  Answer a = handle(*fState, kIdentity, set, rq, io, fScratch, haveRegChannels ? &regChannels : nullptr, readerId);
   const uint32_t generation = fState->association.generation, result = fState->association.result;
   const bool assocEnterprise = fState->association.associated &&
                                sm8750_wifi_auth_type_is_enterprise(fState->association.authType) != 0;
@@ -1095,12 +1103,13 @@ void Sm8750Wifi80211::radioScanEnds()
   uint32_t published = 0;
   const uint32_t done = sm8750_wifi_scan_done(&result, &published);
   IOLockLock(fLock);
+  sm8750wifi::a80211::sweepStaleScanReaders(*fState);
   const bool changed = scanListChanged(fScanEnds, published);
   uint32_t due = scanEndsFromRadio(fScanEnds, done);
   const uint64_t askedAt = fRadioAskAt;
   if (due) {
-    refreshScanLocked();
-    fState->cursor = 0;
+    if (!sm8750wifi::a80211::hasActiveScanReader(*fState)) refreshScanLocked();
+    else fScanEnds.pendingList = true;
   }
   const bool power = fState->power;
   const uint32_t networks = fState->scan.count;

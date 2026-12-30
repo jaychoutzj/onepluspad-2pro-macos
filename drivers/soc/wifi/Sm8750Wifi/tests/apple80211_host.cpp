@@ -74,14 +74,14 @@ struct Rig {
   std::vector<uint8_t> scratch = std::vector<uint8_t>(kScratchBytes);
   Req rq{};
   const struct sm8750_wifi_reg_channels *reg = nullptr;
-  Answer ask(bool set, int32_t type, uint32_t length, bool buffer = true)
+  Answer ask(bool set, int32_t type, uint32_t length, bool buffer = true, uint64_t readerId = 0)
   {
     std::memset(&rq, 0, sizeof rq);
     std::strcpy(rq.name, "en2");
     rq.type = type;
     rq.length = length;
     rq.data = buffer ? User::kBase : 0;
-    return handle(st, kId, set, rq, io, scratch.data(), reg);
+    return handle(st, kId, set, rq, io, scratch.data(), reg, readerId);
   }
   uint32_t u32(uint32_t at) const
   {
@@ -1205,6 +1205,83 @@ int main()
     // an empty list: the end at once
     Rig e2;
     CHECK(e2.ask(true, kScanReq, 0x80).error == 0 && e2.ask(false, kScanResult, kScanResultBytes27).error == kErrEndOfResults);
+
+    // ---- concurrent scan readers: independent per-thread cursors, deferred refresh, stale sweep, LRU eviction
+    {
+      Rig c;
+      c.st.scan.bss[0] = network(1, "net-1", 5180, -45, true);
+      c.st.scan.bss[1] = network(2, "net-2", 5200, -55, true);
+      c.st.scan.bss[2] = network(3, "net-3", 2412, -65, false);
+      c.st.scan.count = 3;
+      constexpr uint64_t kReaderA = 0x1001, kReaderB = 0x2002;
+      auto readBssidTail = [&](uint64_t reader, uint8_t &tail) -> int {
+        Answer res = c.ask(false, kScanResult, kScanResultBytes27, true, reader);
+        if (res.error) return res.error;
+        ScanResult sr;
+        std::memcpy(&sr, c.at(0), sizeof sr);
+        tail = sr.bssid[5];
+        return 0;
+      };
+      // 1. Reader A drains record 0; Reader B issues live SET SCAN_REQ mid-drain.
+      //    Reader A must continue at record 1 (no duplicate 0 -> -3902) and refresh must defer until A finishes.
+      uint8_t b = 0;
+      CHECK(readBssidTail(kReaderA, b) == 0 && b == 1);
+      CHECK(hasActiveScanReader(c.st) && hasOtherActiveScanReader(c.st, kReaderB) && !hasOtherActiveScanReader(c.st, kReaderA));
+      CHECK(c.ask(true, kScanReq, 0x80, true, kReaderB).error == 0);
+      CHECK(readBssidTail(kReaderA, b) == 0 && b == 2);
+      // 2. Reader B starts draining concurrently with Reader A (wake kScanEndNow scenario):
+      //    neither steals entries from the other and A's list end does not rewind B.
+      CHECK(readBssidTail(kReaderB, b) == 0 && b == 1);
+      CHECK(readBssidTail(kReaderA, b) == 0 && b == 3);
+      CHECK(readBssidTail(kReaderA, b) == kErrEndOfResults);
+      CHECK(hasActiveScanReader(c.st) && !hasOtherActiveScanReader(c.st, kReaderB));
+      CHECK(readBssidTail(kReaderB, b) == 0 && b == 2);
+      CHECK(readBssidTail(kReaderB, b) == 0 && b == 3);
+      CHECK(readBssidTail(kReaderB, b) == kErrEndOfResults);
+      CHECK(!hasActiveScanReader(c.st) && c.st.cursor == 0);
+
+      // 3. Abandoned reader recovery via 2-tick mark-and-sweep without blocking refreshes forever.
+      ScanEnds ends;
+      ends.pendingList = true;
+      CHECK(readBssidTail(kReaderA, b) == 0 && b == 1);
+      CHECK(readBssidTail(kReaderB, b) == 0 && b == 1);
+      CHECK(!ends.refreshBeforeRead(c.st));
+      sweepStaleScanReaders(c.st);   // tick 1: marks both stale
+      CHECK(hasActiveScanReader(c.st) && !ends.refreshBeforeRead(c.st));
+      CHECK(readBssidTail(kReaderA, b) == 0 && b == 2);   // A makes progress: clears A's stale bit
+      sweepStaleScanReaders(c.st);   // tick 2: B reaped (abandoned), A kept (marked stale)
+      CHECK(hasActiveScanReader(c.st) && !hasOtherActiveScanReader(c.st, kReaderA));
+      sweepStaleScanReaders(c.st);   // tick 3: A also reaped after staying idle
+      CHECK(!hasActiveScanReader(c.st) && ends.refreshBeforeRead(c.st));
+
+      // 4. Overflow beyond kScanReadersMax evicts stale/LRU slot cleanly; SCANCACHE_CLEAR & DISASSOCIATE(flush) clear all.
+      for (uint64_t rId = 1; rId <= kScanReadersMax + 2; ++rId)
+        CHECK(readBssidTail(0x3000 + rId, b) == 0 && b == 1);
+      CHECK(hasActiveScanReader(c.st));
+      CHECK(c.ask(true, kScanCacheClear, 0, false).error == 0 && !hasActiveScanReader(c.st));
+      c.st.cacheCleared = false;
+      c.st.scan.count = 3;
+      CHECK(readBssidTail(kReaderA, b) == 0 && b == 1);
+      c.put32(0, 1); c.put32(4, 0); c.put32(8, 1);   // DISASSOCIATE with flush=1
+      CHECK(c.ask(true, kDisassociate, 12, true, kReaderB).error == 0 && !hasActiveScanReader(c.st));
+
+      // 5. copyOut fault on record 0 leaks no active reader slot; power-off releases an active slot.
+      c.st.cacheCleared = false;
+      c.st.scan.count = 3;
+      Req bad = {};
+      std::strcpy(bad.name, "en2");
+      bad.type = kScanResult;
+      bad.length = kScanResultBytes27;
+      bad.data = 0x1000;   // outside User::kBase -> copyOut EFAULT
+      CHECK(handle(c.st, kId, false, bad, c.io, c.scratch.data(), c.reg, kReaderA).error == kErrFault);
+      CHECK(!hasActiveScanReader(c.st));
+      CHECK(readBssidTail(kReaderA, b) == 0 && b == 1);
+      c.st.power = false;
+      CHECK(c.ask(false, kScanResult, kScanResultBytes27, true, kReaderA).error == kErrPowerOff);
+      CHECK(!hasActiveScanReader(c.st));
+      c.st.power = true;
+      CHECK(c.ask(true, kScanCacheClear, 0, false).error == 0);
+    }
   }
 
   // ---- the registry's address form; what is not a whole address is refused
