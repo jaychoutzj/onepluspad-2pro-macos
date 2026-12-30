@@ -3,9 +3,8 @@
 // sm8750-rotated: automatic display rotation on native macOS for piano (docs/drivers/sensors.md section 5a). A launchd agent
 // (org.erhai.sm8750-rotated.plist: the login window's session and each user's, so it acts at the login window too) that
 //   reads    Sm8750Sensors' "sm8750-sensors-edge" (its level 4: "top", "left", "bottom", "right", "none"; a number 0..3 is taken
-//            too) whenever its "sm8750-sensors-seq" moves, polled every 250 ms only while that can matter (Sm8750Sensors at level 4,
-//            the cover not attached; every 5 s while the display sleeps): Sm8750Sensors sets its properties without a notification
-//            (sensors.md section 5) and is found by IOKit matching; ErhaiKeyboard's "erhai-keyboard-attached" (0/1) on each
+//            too) on each kIOMessageServicePropertyChange it sends (Sm8750Sensors is found by IOKit matching, and emits that
+//            interest notification whenever its edge changes); ErhaiKeyboard's "erhai-keyboard-attached" (0/1) on each
 //            kIOMessageServicePropertyChange it sends;
 //   decides  AutoRotate.c over SensorsPolicy's ps_rotation_step, the functions the host tests run;
 //   rotates  WindowServer's own rotation of the panel's display, the one System Settings > Displays > Rotation sets. No public API
@@ -34,6 +33,7 @@
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <notify.h>
@@ -278,10 +278,12 @@ typedef struct {
     io_iterator_t matching;
 } Watched;
 static Watched gSensors = {.service_name = "Sm8750Sensors"}, gAudio = {.service_name = "ErhaiAudio"},
-               gButtons = {.service_name = "ErhaiButtons"},
+               gButtons = {.service_name = "ErhaiButtons"}, gDisplay = {.service_name = "IODisplayWrangler"},
                gKeyboard = {.service_name = SM8750_KEYBOARD_SERVICE, .named = true},
                gTouch = {.service_name = SM8750_TOUCH_SERVICE, .named = true};
-static IONotificationPortRef gPort;
+static IONotificationPortRef gPort, gPowerPort;
+static io_connect_t gRootPower;
+static io_object_t gPowerNotifier;
 
 static int readNumber(io_service_t s, CFStringRef key, long *out)
 {
@@ -358,8 +360,7 @@ static void syncPanel(CGDirectDisplayID display, int shown)
 }
 
 // ------------------------------------------------------------------------------------------------------------- the policy
-static CFRunLoopTimerRef gTimer, gSensorsTimer;
-static long gSensorsSeq = -1;
+static CFRunLoopTimerRef gTimer;
 static int gInPolicy, gAgain, gLastShown = -2, gLastWant = -2, gLastEdge = -2, gLastCover = -2;
 static const char *gLastWhy;
 
@@ -441,30 +442,9 @@ static void readInputs(void)
     if (cover != gLastCover) {
         note("keyboard cover %s", coverName(cover));
         gLastCover = cover;
-        if (gSensorsTimer) CFRunLoopTimerSetNextFireDate(gSensorsTimer, CFAbsoluteTimeGetCurrent());   // polling starts or stops
     }
     par_cover(&gAgent, cover, now);
     par_edge(&gAgent, edge, now);
-}
-
-// Sm8750Sensors' properties come without a notification: its sequence every 250 ms while an edge can matter (level 4, the cover not
-// attached, the display awake; every 5 s while it sleeps), never otherwise. Sm8750Sensors itself is found by its matching notification.
-static void sensorsTick(void)
-{
-    double next = 0;
-    long level = 0, seq = -1;
-    const int wanted = gRunning && !gTestEdges && gSensors.service && readNumber(gSensors.service, CFSTR(SENSORS_LEVEL_PROPERTY), &level) &&
-                       level >= 4 && gLastCover != PAR_COVER_ATTACHED;
-    if (wanted) {
-        const CGDirectDisplayID d = panelDisplay();
-        next = d && CGDisplayIsAsleep(d) ? 5 : 0.25;
-        if (readNumber(gSensors.service, CFSTR(SEQ_PROPERTY), &seq) && seq != gSensorsSeq) {
-            gSensorsSeq = seq;
-            readInputs();
-            runPolicy();
-        }
-    }
-    if (gSensorsTimer) CFRunLoopTimerSetNextFireDate(gSensorsTimer, CFAbsoluteTimeGetCurrent() + (next > 0 ? next : 1e9));
 }
 
 static void reloadPrefs(void)
@@ -488,10 +468,16 @@ static void interest(void *ctx, io_service_t service, natural_t type, void *argu
         w->interest = w->service = 0;
     }
     if (w == &gAudio || w == &gButtons) return;
+    if (w == &gDisplay) {
+        if (gRunning && type == kIOMessageDeviceHasPoweredOn) {
+            readInputs();
+            runPolicy();
+        }
+        return;
+    }
     if (gRunning && (type == kIOMessageServicePropertyChange || type == kIOMessageServiceIsTerminated)) {
         readInputs();
         runPolicy();
-        if (w == &gSensors && type == kIOMessageServiceIsTerminated) sensorsTick();
     }
 }
 
@@ -510,7 +496,6 @@ static void matched(void *ctx, io_iterator_t iterator)
     if (gRunning) {
         readInputs();
         runPolicy();
-        if (w == &gSensors) sensorsTick();
     }
 }
 
@@ -535,6 +520,31 @@ static void reconfigured(CGDirectDisplayID display, CGDisplayChangeSummaryFlags 
     (void)display;
     (void)ctx;
     if (!(flags & kCGDisplayBeginConfigurationFlag)) runPolicy();
+}
+
+static void systemPower(void *ctx, io_service_t service, natural_t type, void *argument)
+{
+    (void)ctx;
+    (void)service;
+    if (type == kIOMessageCanSystemSleep || type == kIOMessageSystemWillSleep) {
+        IOAllowPowerChange(gRootPower, (long)argument);
+    } else if (type == kIOMessageSystemHasPoweredOn && gRunning) {
+        readInputs();
+        runPolicy();
+    }
+}
+
+static void sessionUnlocked(CFNotificationCenterRef center, void *observer, CFNotificationName name, const void *object, CFDictionaryRef info)
+{
+    (void)center;
+    (void)observer;
+    (void)name;
+    (void)object;
+    (void)info;
+    if (gRunning) {
+        readInputs();
+        runPolicy();
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------------- one-shot modes
@@ -663,12 +673,21 @@ int main(int argc, char **argv)
             runPolicy();
         });
         CFRunLoopAddTimer(CFRunLoopGetMain(), gTimer, kCFRunLoopDefaultMode);
-        gSensorsTimer = CFRunLoopTimerCreateWithHandler(NULL, CFAbsoluteTimeGetCurrent() + 1e9, 1e9, 0, 0, ^(CFRunLoopTimerRef t) {
-            (void)t;
-            sensorsTick();
-        });
-        CFRunLoopAddTimer(CFRunLoopGetMain(), gSensorsTimer, kCFRunLoopDefaultMode);
         CGDisplayRegisterReconfigurationCallback(reconfigured, NULL);
+        watch(&gDisplay);
+        gRootPower = IORegisterForSystemPower(NULL, &gPowerPort, systemPower, &gPowerNotifier);
+        if (gRootPower && gPowerPort)
+            CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(gPowerPort), kCFRunLoopDefaultMode);
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, sessionUnlocked,
+                                        CFSTR("com.apple.screenIsUnlocked"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        int consoleToken = 0;
+        notify_register_dispatch(kCGNotifyGUIConsoleSessionChanged, &consoleToken, dispatch_get_main_queue(), ^(int t) {
+            (void)t;
+            if (gRunning) {
+                readInputs();
+                runPolicy();
+            }
+        });
         signal(SIGHUP, SIG_IGN);
         dispatch_source_t hup = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGHUP, 0, dispatch_get_main_queue());
         dispatch_source_set_event_handler(hup, ^{
@@ -687,7 +706,6 @@ int main(int argc, char **argv)
         gRunning = 1;
         readInputs();
         runPolicy();
-        sensorsTick();
         CFRunLoopRun();
     }
     return 0;
