@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../EnterpriseState.h"
+#include "../HandshakeTimeout.h"
 #include "../SaeCrypto.h"
 
 static int gFails;
@@ -278,6 +279,19 @@ int main(void)
   CHECK(!ent.pmk_ready && ent.pmk_generation == 0 && ent.early_m1_len == 0);
   for (size_t i = 0; i < sizeof ent.pmk; i++) CHECK(ent.pmk[i] == 0);
   ent_state_wipe(&ent);
+
+  // 6. Handshake M1 wait timeout policy: block indefinitely (-1) when idle or authorized; exact remaining ms when armed.
+  CHECK(supplicant_m1_wait_ms(0, 0, 1000) == -1);
+  CHECK(supplicant_m1_wait_ms(0, -1, 1000) == -1);
+  CHECK(supplicant_m1_wait_ms(1, 1000, 5000) == -1);
+  CHECK(supplicant_m1_wait_ms(2, 0, 5000) == -1);
+  CHECK(supplicant_m1_wait_ms(2, 1000, 50000) == -1);
+  CHECK(supplicant_m1_wait_ms(0, 1000, 1000) == SM8750_WIFI_M1_TIMEOUT_MS);
+  CHECK(supplicant_m1_wait_ms(0, 1000, 900) == SM8750_WIFI_M1_TIMEOUT_MS);
+  CHECK(supplicant_m1_wait_ms(0, 1000, 1001) == SM8750_WIFI_M1_TIMEOUT_MS - 1);
+  CHECK(supplicant_m1_wait_ms(0, 1000, 10999) == 1);
+  CHECK(supplicant_m1_wait_ms(0, 1000, 11000) == 0);
+  CHECK(supplicant_m1_wait_ms(0, 1000, 99999) == 0);
 
   printf(gFails ? "sae_host: %d failure(s)\n" : "sae_host: all checks passed\n", gFails);
   return gFails ? 1 : 0;
