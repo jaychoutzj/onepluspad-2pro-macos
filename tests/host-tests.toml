@@ -2129,7 +2129,14 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 
 [[test]]
 name = "aop-audio-plugin"
-paths = ["userland/aop-audio-plugin/", "drivers/soc/audio/Sm8750Audio/AudioTiming.h", "tools/build-support/desktop.py"]
+paths = [
+  "userland/aop-audio-plugin/",
+  "drivers/soc/audio/Sm8750Audio/AudioTiming.h",
+  "tools/build-support/desktop.py",
+  "image/build_volumes.py",
+  "userland/osk/build.py",
+  "userland/osk/org.erhai.touchkeyboard.plist",
+]
 run = '''
 p=userland/aop-audio-plugin
 grep -q '(s == kProp_AVTC || s == kProp_AVTE) && !erhai_aop_platform_client(inClientPID)' "$p/ErhaiAOPAudioPlugin.m"
@@ -2138,13 +2145,44 @@ for t in aop_ring_host platform_client; do
     "$OUT/$t"
 done
 python3 - "$OUT" <<'PY'
-# The image links the bundle, not its files, from the folder that coreaudiod looks in.
-import runpy, sys
+# Sandboxed clients (App Sandbox and coreaudiod) deny /opt/erhai targets behind /Library symlinks, so Input Methods and HAL
+# plug-ins stay under System/Library/... via the kernel's read-only union mounts instead of being relocated with /opt/erhai links.
+import plistlib, runpy, sys
 from pathlib import Path
-out, bundle = Path(sys.argv[1]), 'Audio/Plug-Ins/HAL/ErhaiAOPAudioPlugin.driver'
+out = Path(sys.argv[1])
+sys.path.insert(0, str(Path('image').resolve()))
+volumes = runpy.run_path('image/build_volumes.py')
+desktop = runpy.run_path('tools/build-support/desktop.py')
+osk_build = runpy.run_path('userland/osk/build.py')
+aop_build = runpy.run_path('userland/aop-audio-plugin/build.py')
+mounts = desktop['PROJECT_MOUNTS']
+osk_app, aop_bundle = osk_build['APP'], aop_build['BUNDLE']
+assert 'System/Library/Input Methods' in mounts and osk_app.startswith('System/Library/Input Methods/'), (osk_app, mounts)
+assert 'System/Library/Audio/Plug-Ins/HAL' in mounts and aop_bundle.startswith('System/Library/Audio/Plug-Ins/HAL/'), (aop_bundle, mounts)
+assert desktop['DRIVER_UTILITIES']['ErhaiAudio'] == (f'{aop_bundle}/',), desktop['DRIVER_UTILITIES']['ErhaiAudio']
+agent = plistlib.loads(Path('userland/osk/org.erhai.touchkeyboard.plist').read_bytes())
+assert agent['ProgramArguments'] == [f'/{osk_app}/Contents/MacOS/ErhaiTouchKeyboard'], agent['ProgramArguments']
 (out / 'file').write_bytes(b'')
-files = [dict(source=str(out / 'file'), path=f'Library/{bundle}/Contents/{name}', volume='Project', mode=0o644) for name in ('Info.plist', 'MacOS/ErhaiAOPAudioPlugin')]
-listing = runpy.run_path('tools/build-support/desktop.py')['relocate'](files, out)
-assert listing.read_text() == f'Library/{bundle}\topt/erhai/{bundle}\n', listing.read_text()
+plugin_files = [
+    dict(source=str(out / 'file'), path=f'{osk_app}/Contents/{name}', volume='Project', mode=0o644)
+    for name in ('Info.plist', 'MacOS/ErhaiTouchKeyboard')
+] + [
+    dict(source=str(out / 'file'), path=f'{aop_bundle}/Contents/{name}', volume='Project', mode=0o644)
+    for name in ('Info.plist', 'MacOS/ErhaiAOPAudioPlugin')
+]
+listing = desktop['relocate'](plugin_files, out)
+assert listing.read_text() == '', listing.read_text()
+assert [f['path'] for f in plugin_files] == [
+    f'{osk_app}/Contents/Info.plist',
+    f'{osk_app}/Contents/MacOS/ErhaiTouchKeyboard',
+    f'{aop_bundle}/Contents/Info.plist',
+    f'{aop_bundle}/Contents/MacOS/ErhaiAOPAudioPlugin',
+]
+all_files = list(plugin_files) + [
+    dict(source=str(out / 'file'), path=f'{m}/probe', volume='Project', mode=0o644)
+    for m in mounts if m not in ('System/Library/Input Methods', 'System/Library/Audio/Plug-Ins/HAL')
+]
+raw_mounts = volumes['project_mounts'](dict(project_mounts=list(mounts), file=all_files))
+assert raw_mounts.decode().splitlines() == list(mounts), raw_mounts
 PY
 '''

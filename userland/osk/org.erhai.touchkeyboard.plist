@@ -7,7 +7,7 @@
   <key>Label</key><string>org.erhai.touchkeyboard</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/Library/Input Methods/ErhaiTouchKeyboard.app/Contents/MacOS/ErhaiTouchKeyboard</string>
+    <string>/System/Library/Input Methods/ErhaiTouchKeyboard.app/Contents/MacOS/ErhaiTouchKeyboard</string>
   </array>
   <key>LimitLoadToSessionType</key>
   <array>

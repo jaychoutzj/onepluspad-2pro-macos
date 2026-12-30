@@ -14,7 +14,7 @@ from project_identity import bundle as stamp_bundle
 # The system takes only an identifier with .inputmethod. in it for an input method's.
 IDENTIFIER = 'org.erhai.inputmethod.touchkeyboard'
 NAME = 'ErhaiTouchKeyboard'
-APP = f'Library/Input Methods/{NAME}.app'
+APP = f'System/Library/Input Methods/{NAME}.app'
 TITLE = {'en': 'On-Screen Keyboard', 'zh-Hans': '屏幕键盘'}
 
 
